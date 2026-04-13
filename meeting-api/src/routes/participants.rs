@@ -155,24 +155,25 @@ pub async fn join_meeting(
 
         if is_guest {
             // Guests always go through the waiting room, regardless of the
-            // waiting_room_enabled flag. Use join_attendee but override auto-admission.
-            let (auto_admitted, row, waiting_room_enabled) =
-                db_participants::join_attendee(&state.db, meeting.id, &user_id, display_name).await?;
-
-            // Never auto-admit guests — always put them in waiting room.
-            let mut resp = row.into_participant_status(None);
-            if auto_admitted {
-                resp.status = "waiting".to_string();
-            }
+            // waiting_room_enabled flag.
+            let row = db_participants::upsert_waiting(
+                &state.db,
+                meeting.id,
+                &user_id,
+                display_name,
+            )
+            .await?;
 
             let dn = display_name.unwrap_or(&user_id);
             let observer =
                 generate_observer_token(&state.jwt_secret, &user_id, &meeting_id, dn)?;
 
+            let mut resp = row.into_participant_status(None);
             resp.observer_token = Some(observer);
-            resp.waiting_room_enabled = Some(waiting_room_enabled);
+            resp.waiting_room_enabled = Some(meeting.waiting_room_enabled);
             resp.host_display_name = meeting.host_display_name;
             resp.host_user_id = meeting.creator_id;
+            // Include the guest ID so the client can persist it.
             resp.user_id = user_id;
             nats_events::publish_waiting_room_updated(state.nats.as_ref(), &meeting_id).await;
             return Ok(Json(APIResponse::ok(resp)));
