@@ -66,6 +66,7 @@ pub enum AuthMode {
 pub struct MeetingApiClient {
     base_url: String,
     auth: AuthMode,
+    guest_id: Option<String>,
     http: Client,
 }
 
@@ -80,6 +81,20 @@ impl MeetingApiClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             auth,
+            guest_id: None,
+            http: Client::new(),
+        }
+    }
+
+    /// Create a new client with an optional guest ID header.
+    ///
+    /// When `guest_id` is `Some`, the client includes `X-Guest-Id` on every
+    /// request so unauthenticated guests can identify themselves.
+    pub fn new_with_guest_id(base_url: &str, auth: AuthMode, guest_id: Option<String>) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            auth,
+            guest_id,
             http: Client::new(),
         }
     }
@@ -115,7 +130,7 @@ impl MeetingApiClient {
     }
 
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.auth {
+        let builder = match &self.auth {
             AuthMode::Cookie => {
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -129,6 +144,12 @@ impl MeetingApiClient {
             AuthMode::Bearer(token) => {
                 builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
             }
+        };
+        // Attach guest ID header if present.
+        if let Some(ref guest_id) = self.guest_id {
+            builder.header("X-Guest-Id", guest_id.as_str())
+        } else {
+            builder
         }
     }
 }

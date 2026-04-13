@@ -15,16 +15,17 @@
 
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use chrono::Utc;
 use videocall_meeting_types::{
     requests::JoinMeetingRequest,
     responses::{APIResponse, ParticipantStatusResponse},
+    APIError,
 };
 
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, OptionalAuthUser};
 use crate::db::{meetings as db_meetings, participants as db_participants};
 use crate::error::AppError;
 use crate::nats_events;
@@ -52,27 +53,51 @@ fn extract_guest_id(headers: &HeaderMap) -> Option<String> {
 
 /// POST /api/v1/meetings/{meeting_id}/join
 ///
-/// If the meeting doesn't exist, create it with the joining user as host.
+/// If the meeting doesn't exist and the user is authenticated, create it with
+/// the joining user as host. Guests (unauthenticated) CANNOT create meetings.
 /// Hosts are auto-admitted and receive a room_token immediately.
-/// Attendees enter the waiting room.
+/// Attendees enter the waiting room. Guests always enter the waiting room.
 pub async fn join_meeting(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    OptionalAuthUser(auth_user): OptionalAuthUser,
+    headers: HeaderMap,
     Path(meeting_id): Path<String>,
     body: Option<Json<JoinMeetingRequest>>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {
     let display_name = body.as_ref().and_then(|b| b.display_name.as_deref());
 
+    // Determine identity: authenticated user or guest.
+    let (user_id, is_guest) = match &auth_user {
+        Some(au) => (au.user_id.clone(), false),
+        None => {
+            // Guests must provide a display_name.
+            if display_name.is_none() {
+                return Err(AppError::new(
+                    StatusCode::BAD_REQUEST,
+                    APIError::bad_request("display_name is required for guest users"),
+                ));
+            }
+            // Reuse an existing guest ID from the header, or generate a new one.
+            let guest_id = extract_guest_id(&headers).unwrap_or_else(generate_guest_id);
+            (guest_id, true)
+        }
+    };
+
     let meeting = match db_meetings::get_by_room_id(&state.db, &meeting_id).await? {
         Some(m) => m,
         None => {
+            if is_guest {
+                // Guests cannot create meetings.
+                return Err(AppError::meeting_not_found(&meeting_id));
+            }
             // Auto-create meeting with this user as host.
             let attendees = serde_json::Value::Array(vec![]);
             db_meetings::create(&state.db, &meeting_id, &user_id, None, &attendees).await?
         }
     };
 
-    let is_host = meeting.creator_id.as_deref() == Some(user_id.as_str());
+    // Guests are never host.
+    let is_host = !is_guest && meeting.creator_id.as_deref() == Some(user_id.as_str());
 
     if is_host {
         // Activate the meeting if it's idle or ended.
@@ -104,7 +129,7 @@ pub async fn join_meeting(
         resp.host_user_id = meeting.creator_id;
         Ok(Json(APIResponse::ok(resp)))
     } else {
-        // Attendee: must wait for admission if meeting is active.
+        // Attendee (or guest): must wait for admission if meeting is active.
         let current_state = meeting.state.as_deref().unwrap_or("idle");
         if current_state != "active" {
             // Meeting exists but isn't active yet. Return a "waiting_for_meeting"
@@ -128,8 +153,34 @@ pub async fn join_meeting(
             return Ok(Json(APIResponse::ok(resp)));
         }
 
-        // Atomically check waiting_room_enabled and insert participant in one
-        // transaction, using FOR UPDATE to serialize against concurrent toggles.
+        if is_guest {
+            // Guests always go through the waiting room, regardless of the
+            // waiting_room_enabled flag. Use join_attendee but override auto-admission.
+            let (auto_admitted, row, waiting_room_enabled) =
+                db_participants::join_attendee(&state.db, meeting.id, &user_id, display_name).await?;
+
+            // Never auto-admit guests — always put them in waiting room.
+            let mut resp = row.into_participant_status(None);
+            if auto_admitted {
+                resp.status = "waiting".to_string();
+            }
+
+            let dn = display_name.unwrap_or(&user_id);
+            let observer =
+                generate_observer_token(&state.jwt_secret, &user_id, &meeting_id, dn)?;
+
+            resp.observer_token = Some(observer);
+            resp.waiting_room_enabled = Some(waiting_room_enabled);
+            resp.host_display_name = meeting.host_display_name;
+            resp.host_user_id = meeting.creator_id;
+            resp.user_id = user_id;
+            nats_events::publish_waiting_room_updated(state.nats.as_ref(), &meeting_id).await;
+            return Ok(Json(APIResponse::ok(resp)));
+        }
+
+        // Authenticated attendee: atomically check waiting_room_enabled and
+        // insert participant in one transaction, using FOR UPDATE to serialize
+        // against concurrent toggles.
         let (auto_admitted, row, waiting_room_enabled) =
             db_participants::join_attendee(&state.db, meeting.id, &user_id, display_name).await?;
 
@@ -170,11 +221,19 @@ pub async fn join_meeting(
 /// GET /api/v1/meetings/{meeting_id}/status
 ///
 /// Polling endpoint. When status is 'admitted', the response includes the room_token.
+/// Supports both authenticated users and guests (via X-Guest-Id header).
 pub async fn get_my_status(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    OptionalAuthUser(auth_user): OptionalAuthUser,
+    headers: HeaderMap,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {
+    let user_id = match &auth_user {
+        Some(au) => au.user_id.clone(),
+        None => extract_guest_id(&headers)
+            .ok_or_else(|| AppError::unauthorized_msg("No session or guest ID"))?,
+    };
+
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
         .await?
         .ok_or_else(|| AppError::meeting_not_found(&meeting_id))?;
@@ -209,11 +268,20 @@ pub async fn get_my_status(
 }
 
 /// POST /api/v1/meetings/{meeting_id}/leave
+///
+/// Supports both authenticated users and guests (via X-Guest-Id header).
 pub async fn leave_meeting(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    OptionalAuthUser(auth_user): OptionalAuthUser,
+    headers: HeaderMap,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {
+    let user_id = match &auth_user {
+        Some(au) => au.user_id.clone(),
+        None => extract_guest_id(&headers)
+            .ok_or_else(|| AppError::unauthorized_msg("No session or guest ID"))?,
+    };
+
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
         .await?
         .ok_or_else(|| AppError::meeting_not_found(&meeting_id))?;

@@ -131,6 +131,32 @@ fn generate_local_id() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Guest ID for unauthenticated meeting participants
+// ---------------------------------------------------------------------------
+
+const GUEST_ID_STORAGE_KEY: &str = "vc_guest_id";
+
+/// Get or create a guest ID for unauthenticated users.
+///
+/// Guest IDs are stored in localStorage so the same guest can poll status
+/// and leave without a session cookie. The format is `guest-<random hex>`.
+pub fn get_or_create_guest_id() -> String {
+    let window = web_sys::window().expect("no window");
+    if let Some(storage) = window.local_storage().ok().flatten() {
+        if let Ok(Some(id)) = storage.get_item(GUEST_ID_STORAGE_KEY) {
+            if !id.is_empty() && id.starts_with("guest-") {
+                return id;
+            }
+        }
+        let id = format!("guest-{}", generate_local_id());
+        let _ = storage.set_item(GUEST_ID_STORAGE_KEY, &id);
+        id
+    } else {
+        format!("guest-{}", generate_local_id())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Legacy storage migration
 // ---------------------------------------------------------------------------
 

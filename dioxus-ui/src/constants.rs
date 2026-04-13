@@ -138,8 +138,10 @@ pub fn meeting_api_base_url() -> Result<String, String> {
 
 pub fn meeting_api_client() -> Result<videocall_meeting_client::MeetingApiClient, String> {
     let base_url = meeting_api_base_url()?;
-    Ok(videocall_meeting_client::MeetingApiClient::new(
+    let guest_id = crate::context::get_or_create_guest_id();
+    Ok(videocall_meeting_client::MeetingApiClient::new_with_guest_id(
         &base_url,
         videocall_meeting_client::AuthMode::Cookie,
+        Some(guest_id),
     ))
 }
