@@ -64,6 +64,33 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
+/// Optional authentication extractor. Returns `None` for unauthenticated
+/// requests instead of rejecting with 401.
+#[derive(Debug)]
+pub struct OptionalAuthUser(pub Option<AuthUser>);
+
+impl FromRequestParts<AppState> for OptionalAuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = match extract_session_token(parts, &state.cookie_name) {
+            Some(t) => t,
+            None => return Ok(OptionalAuthUser(None)),
+        };
+
+        match token::decode_session_token(&state.jwt_secret, &token) {
+            Ok(claims) => Ok(OptionalAuthUser(Some(AuthUser {
+                user_id: claims.sub,
+                name: claims.name,
+            }))),
+            Err(_) => Ok(OptionalAuthUser(None)),
+        }
+    }
+}
+
 /// Extract the raw session JWT from the request.
 ///
 /// Checks (in order):

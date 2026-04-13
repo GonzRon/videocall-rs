@@ -15,6 +15,7 @@
 
 use axum::{
     extract::{Path, State},
+    http::HeaderMap,
     Json,
 };
 use chrono::Utc;
@@ -29,6 +30,25 @@ use crate::error::AppError;
 use crate::nats_events;
 use crate::state::AppState;
 use crate::token::{generate_observer_token, generate_room_token};
+
+/// Generate a random guest user ID in the format `guest-<12 random hex chars>`.
+fn generate_guest_id() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let hex: String = (0..12)
+        .map(|_| format!("{:x}", rng.gen_range(0u8..16)))
+        .collect();
+    format!("guest-{hex}")
+}
+
+/// Extract guest ID from the `X-Guest-Id` header, if present.
+fn extract_guest_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("X-Guest-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.starts_with("guest-"))
+}
 
 /// POST /api/v1/meetings/{meeting_id}/join
 ///

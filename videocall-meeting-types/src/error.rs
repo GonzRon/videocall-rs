@@ -133,6 +133,14 @@ impl APIError {
             engineering_error: Some(detail.to_string()),
         }
     }
+
+    pub fn bad_request(message: &str) -> Self {
+        Self {
+            code: "BAD_REQUEST".to_string(),
+            message: message.to_string(),
+            engineering_error: None,
+        }
+    }
 }
 
 impl std::fmt::Display for APIError {
