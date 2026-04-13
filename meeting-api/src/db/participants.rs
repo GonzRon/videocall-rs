@@ -127,33 +127,6 @@ pub async fn join_attendee(
     Ok((!waiting_room_enabled, row, waiting_room_enabled))
 }
 
-/// Insert or update a participant as 'waiting', regardless of the meeting's
-/// waiting_room_enabled setting. Used for guest users who must always wait
-/// for host admission.
-pub async fn upsert_waiting(
-    pool: &PgPool,
-    meeting_id: i32,
-    user_id: &str,
-    display_name: Option<&str>,
-) -> Result<ParticipantRow, sqlx::Error> {
-    let query = format!(
-        r#"
-        INSERT INTO meeting_participants (meeting_id, user_id, status, is_host, display_name)
-        VALUES ($1, $2, 'waiting', FALSE, $3)
-        ON CONFLICT (meeting_id, user_id)
-        DO UPDATE SET status = 'waiting', left_at = NULL,
-                      display_name = COALESCE($3, meeting_participants.display_name)
-        RETURNING {PARTICIPANT_COLUMNS}
-        "#
-    );
-    sqlx::query_as::<_, ParticipantRow>(&query)
-        .bind(meeting_id)
-        .bind(user_id)
-        .bind(display_name)
-        .fetch_one(pool)
-        .await
-}
-
 /// Get all participants in 'waiting' status for a meeting.
 pub async fn get_waiting(
     pool: &PgPool,
